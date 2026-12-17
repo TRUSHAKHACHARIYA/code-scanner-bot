@@ -240,6 +240,16 @@ def _load_json(p: Path):
         return None
 
 
+def _rel(fpath: str) -> str:
+    ws = os.environ.get("GITHUB_WORKSPACE", "")
+    if ws and fpath.startswith(ws + "/"):
+        fpath = fpath[len(ws) + 1:]
+    for prefix in ("/repo/", "./"):
+        if fpath.startswith(prefix):
+            fpath = fpath[len(prefix):]
+    return fpath
+
+
 def collect(d: Path):
     findings, tools = [], {}
 
@@ -298,7 +308,7 @@ def collect(d: Path):
                 fpath, _, sig = line[:-6].rpartition(": ")
                 findings.append({"tool": "clamav", "rule": sig, "severity": "critical",
                                  "message": f"Malware signature match: {sig}",
-                                 "file": fpath.replace("/repo/", "").lstrip("./"),
+                                 "file": _rel(fpath),
                                  "line": 0, "snippet": ""})
     return findings, tools
 
@@ -364,6 +374,14 @@ def cmd_report(args):
     print(f"verdict={verdict} counts={counts}")
 
 
+def cmd_malware_files(args):
+    """Print the files holding malware evidence (critical heuristics or ClamAV), one per line."""
+    findings, _ = collect(Path(args.dir))
+    files = sorted({f["file"] for f in findings
+                    if f["tool"] in ("heuristics", "clamav") and f["severity"] == "critical" and f["file"]})
+    print("\n".join(files))
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -376,8 +394,10 @@ def main():
     r.add_argument("--md", required=True)
     r.add_argument("--fail-on", default="high", choices=list(SEVERITY_ORDER))
     r.add_argument("--max-rows", type=int, default=50)
+    m = sub.add_parser("malware-files")
+    m.add_argument("--dir", required=True)
     a = ap.parse_args()
-    {"heuristics": cmd_heuristics, "report": cmd_report}[a.cmd](a)
+    {"heuristics": cmd_heuristics, "report": cmd_report, "malware-files": cmd_malware_files}[a.cmd](a)
 
 
 if __name__ == "__main__":

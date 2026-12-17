@@ -10,9 +10,13 @@ on:
         type: string
         default: high
       auto_restore_on_force_push:
-        description: "Roll a branch back when force-pushed code fails the scan"
+        description: "Roll a branch back when a force push brings in MALWARE"
         type: boolean
-        default: false
+        default: true
+      malware_fix:
+        description: "When malware lands on a branch: pr (open a fix PR), push (commit the fix directly), off"
+        type: string
+        default: pr
       auto_close_malicious_pr:
         description: "Close PRs judged malicious"
         type: boolean
@@ -154,6 +158,7 @@ jobs:
           FAIL_ON: ${{ inputs.fail_on }}
         run: |
           python3 "$RUNNER_TEMP/scanner.py" report --dir scan-results --md scan-results/report.md --fail-on "$FAIL_ON"
+          python3 "$RUNNER_TEMP/scanner.py" malware-files --dir scan-results > scan-results/malware-files.txt
           cat scan-results/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results
@@ -222,13 +227,13 @@ jobs:
             const fs = require('fs');
             const { VERDICT, FORCED, BEFORE, AUTO_RESTORE } = process.env;
             const branch = context.ref.replace('refs/heads/', '');
-            const restoring = FORCED === 'true' && VERDICT !== 'pass' && AUTO_RESTORE === 'true';
+            const restoring = FORCED === 'true' && VERDICT === 'malicious' && AUTO_RESTORE === 'true';
             const title = `${VERDICT === 'malicious' ? '🚨 Malicious code' : FORCED === 'true' ? '⚠️ Force push' : 'Security alert'} on \`${branch}\` by @${context.actor} (scan: ${VERDICT})`;
             let body = fs.readFileSync('scan-results/report.md', 'utf8');
             if (FORCED === 'true') {
               body += `\n### Force push details\n- Branch: \`${branch}\`\n- Before: \`${BEFORE}\`\n- After: \`${context.sha}\`\n- Pushed by: @${context.actor}\n`;
               body += restoring
-                ? `\n**Action taken:** the branch is being rolled back to \`${BEFORE}\` automatically.\n`
+                ? `\n**Action taken:** malware was found, so the branch is being rolled back to \`${BEFORE}\` automatically.\n`
                 : `\nTo restore the previous state:\n\`\`\`bash\ngit fetch origin ${BEFORE}\ngit push --force origin ${BEFORE}:refs/heads/${branch}\n\`\`\`\n`;
             }
             body += `\n[Workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
@@ -253,7 +258,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' &&
       needs.scan.outputs.forced == 'true' &&
-      (needs.scan.outputs.verdict == 'fail' || needs.scan.outputs.verdict == 'malicious') &&
+      needs.scan.outputs.verdict == 'malicious' &&
       inputs.auto_restore_on_force_push
     runs-on: ubuntu-latest
     permissions:
@@ -277,3 +282,115 @@ jobs:
           fi
           git push --force-with-lease="refs/heads/$BRANCH:$AFTER" origin "$BEFORE:refs/heads/$BRANCH"
           echo "::notice::Rolled $BRANCH back from $AFTER to $BEFORE"
+
+  # Malware landed on a branch: put each infected file back to its last version before
+  # this push (or delete it if it is new), then open a fix PR or commit the fix directly.
+  remove-malware:
+    name: Remove malware
+    needs: scan
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.scan.outputs.verdict == 'malicious' && inputs.malware_fix != 'off' &&
+      !(needs.scan.outputs.forced == 'true' && inputs.auto_restore_on_force_push)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: scan-results-${{ github.run_id }}
+          path: ${{ runner.temp }}/scan-results
+      - name: Load scanner from bot repo
+        env:
+          BOT_REF: ${{ inputs.bot_ref }}
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/TRUSHAKHACHARIYA/code-scanner-bot/${BOT_REF}/scripts/scanner.py" \
+            -o "$RUNNER_TEMP/scanner.py"
+      - name: Quarantine infected files
+        id: fix
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          LIST="$RUNNER_TEMP/scan-results/malware-files.txt"
+          [ -s "$LIST" ] || { echo "No file list; nothing to remove."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          git fetch -q origin "$BEFORE" 2>/dev/null || true
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # New branch (or history gone): use where it split off the default branch.
+            BEFORE=$(git merge-base HEAD "origin/$DEFAULT_BRANCH" 2>/dev/null || true)
+          fi
+          HAVE_BEFORE=false; [ -n "$BEFORE" ] && [ "$BEFORE" != "$SHA" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null && HAVE_BEFORE=true
+          : > "$RUNNER_TEMP/actions.md"
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 || continue
+            if $HAVE_BEFORE && git cat-file -e "$BEFORE:$f" 2>/dev/null; then
+              git show "$BEFORE:$f" > "$f"
+              # Only keep the old version if it is clean itself.
+              printf '%s\n' "$f" > "$RUNNER_TEMP/one.txt"
+              python3 "$RUNNER_TEMP/scanner.py" heuristics --files "$RUNNER_TEMP/one.txt" --out "$RUNNER_TEMP/one.json" >/dev/null
+              if grep -q '"severity": "critical"' "$RUNNER_TEMP/one.json"; then
+                git rm -q -- "$f"; echo "- \`$f\`: **deleted** (older version is infected too)" >> "$RUNNER_TEMP/actions.md"
+              else
+                git add -- "$f"; echo "- \`$f\`: **restored** to the clean version from \`${BEFORE:0:8}\`" >> "$RUNNER_TEMP/actions.md"
+              fi
+            else
+              git rm -q -- "$f"; echo "- \`$f\`: **deleted** (new file added by this push)" >> "$RUNNER_TEMP/actions.md"
+            fi
+          done < "$LIST"
+          if git diff --cached --quiet; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "security: remove malware found in ${SHA:0:8}" -m "$(cat "$RUNNER_TEMP/actions.md")"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Commit fix directly to the branch
+        id: direct
+        if: steps.fix.outputs.changed == 'true' && inputs.malware_fix == 'push'
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if git push -q origin "HEAD:refs/heads/$BRANCH"; then echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else echo "::warning::Could not push to $BRANCH (protected or moved); opening a PR instead."; echo "pushed=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Push fix branch
+        id: branch
+        if: steps.fix.outputs.changed == 'true' && steps.direct.outputs.pushed != 'true'
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          FIX="security/remove-malware-${SHA:0:8}"
+          git push -q -f origin "HEAD:refs/heads/$FIX"
+          echo "name=$FIX" >> "$GITHUB_OUTPUT"
+      - name: Open fix PR (or an issue if PRs from Actions are not allowed)
+        if: steps.fix.outputs.changed == 'true'
+        uses: actions/github-script@v7
+        env:
+          FIX_BRANCH: ${{ steps.branch.outputs.name }}
+          PUSHED: ${{ steps.direct.outputs.pushed }}
+        with:
+          script: |
+            const fs = require('fs');
+            const branch = context.ref.replace('refs/heads/', '');
+            const acts = fs.readFileSync(`${process.env.RUNNER_TEMP}/actions.md`, 'utf8');
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            if (process.env.PUSHED === 'true') {
+              await github.rest.issues.create({ ...context.repo,
+                title: `🧹 Malware removed from \`${branch}\``,
+                body: `Code Scanner Bot found malware in commit ${context.sha} (pushed by @${context.actor}) and committed a fix directly to \`${branch}\`:\n\n${acts}\n[Scan run](${run})` });
+              return;
+            }
+            const fix = process.env.FIX_BRANCH;
+            const body = `Code Scanner Bot found malware in commit ${context.sha} (pushed by @${context.actor}).\n\n### What this PR does\n${acts}\n**Merge this PR to remove the malware.** Then check how it got in, and change any passwords or keys that code could have read.\n\n[Scan run](${run})`;
+            try {
+              const pr = await github.rest.pulls.create({ ...context.repo, head: fix, base: branch,
+                title: `🧹 Remove malware from ${branch}`, body });
+              core.notice(`Opened ${pr.data.html_url}`);
+            } catch (e) {
+              const compare = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/compare/${branch}...${fix}?expand=1`;
+              await github.rest.issues.create({ ...context.repo, title: `🧹 Malware fix ready for \`${branch}\`: open the PR`,
+                body: body + `\n\nThe bot could not open the PR itself (repo setting *Allow GitHub Actions to create pull requests* is off). **[Click here to open it](${compare})**.` });
+            }
