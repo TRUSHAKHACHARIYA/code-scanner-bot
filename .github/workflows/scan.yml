@@ -135,9 +135,14 @@ jobs:
         run: |
           sudo apt-get -qq update && sudo apt-get -qq install -y clamav > /dev/null
           sudo systemctl stop clamav-freshclam 2>/dev/null || true
-          mkdir -p /tmp/clamav-db
-          sudo freshclam --datadir=/tmp/clamav-db --quiet || echo "freshclam failed, using cached signatures"
-          sudo chmod -R a+r /tmp/clamav-db
+          sudo mkdir -p /tmp/clamav-db
+          sudo chown -R clamav:clamav /tmp/clamav-db   # freshclam drops privileges to the clamav user
+          sudo freshclam --datadir=/tmp/clamav-db --quiet || echo "::warning::freshclam failed, using cached signatures"
+          sudo chmod -R a+rX /tmp/clamav-db
+          if ! ls /tmp/clamav-db/*.c[lv]d >/dev/null 2>&1; then
+            echo "::warning::No ClamAV signatures available; skipping malware signature scan"
+            exit 0
+          fi
           # Scan the whole working tree (malware can hide in any file, changed or not).
           clamscan -r -i --database=/tmp/clamav-db --exclude-dir='^\./\.git$' --exclude-dir='^\./scan-results$' \
             --max-filesize=100M --log=scan-results/clamav.log . || true
