@@ -312,7 +312,10 @@ def cmd_report(args):
         counts[f["severity"] if f["severity"] in counts else "medium"] += 1
 
     threshold = SEVERITY_ORDER[args.fail_on]
-    if counts["critical"]:
+    # "malicious" is reserved for malware evidence (signatures / backdoor patterns).
+    # A critical CVE in a dependency or a leaked secret is serious, but it is not malware.
+    malware = [f for f in findings if f["tool"] in ("heuristics", "clamav") and f["severity"] == "critical"]
+    if malware:
         verdict = "malicious"
     elif any(SEVERITY_ORDER[f["severity"]] >= threshold for f in findings if f["severity"] in SEVERITY_ORDER):
         verdict = "fail"
@@ -342,6 +345,14 @@ def cmd_report(args):
         if len(findings) > args.max_rows:
             md += ["", f"_...and {len(findings) - args.max_rows} more. Download the `scan-results` artifact for everything._"]
     Path(args.md).write_text("\n".join(md) + "\n")
+    by_tool = {}
+    for f in findings:
+        by_tool.setdefault(f["tool"], {}).setdefault(f["severity"], 0)
+        by_tool[f["tool"]][f["severity"]] += 1
+    for tool, c in sorted(by_tool.items()):
+        print(f"  {tool}: {c}")
+    for f in findings[:15]:
+        print(f"  [{f['severity'].upper()}] {f['tool']} {f['rule']} {f['file']}:{f.get('line', 0)} - {f['message'][:100]}")
     Path(d / "all-findings.json").write_text(json.dumps(findings, indent=2))
 
     gh_out = os.environ.get("GITHUB_OUTPUT")
