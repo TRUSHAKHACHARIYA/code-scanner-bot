@@ -104,7 +104,7 @@ FILE_RULES = [
      r"\"runOn\"\s*:\s*\"folderOpen\""),
     ("vscode-autorun-settings", "high", "VS Code settings that allow tasks to auto-run",
      re.compile(r"(?:^|/)\.vscode/settings\.json$"),
-     r"\"task\.allowAutomaticTasks\"\s*:\s*\"?on"),
+     r"\"task\.allowAutomaticTasks\"\s*:\s*(?:\"on\"|true)"),
     ("npm-hidden-init-hook", "critical", "package.json script runs a hidden loader (node init)",
      re.compile(r"(?:^|/)package\.json$"),
      r"\"[^\"]+\"\s*:\s*\"[^\"]*\bnode\s+\.?/?init(?:\.js)?\b[^\"]*&&"),
