@@ -1,0 +1,262 @@
+name: Code Scanner Bot
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+# Tunables (set in Settings > Secrets and variables > Actions > Variables):
+#   SCAN_FAIL_ON                 info|low|medium|high|critical  (default: high)
+#   AUTO_RESTORE_ON_FORCE_PUSH   "true" => roll a branch back to its pre-force-push commit
+#                                when the force-pushed code fails the scan
+#   AUTO_CLOSE_MALICIOUS_PR      "true" => close PRs whose verdict is "malicious"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scan-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Security scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
+      issues: write
+    outputs:
+      verdict: ${{ steps.report.outputs.verdict }}
+      forced: ${{ steps.scope.outputs.forced }}
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Work out what to scan. Force pushes and new branches get a FULL scan,
+      # because the old history may have been rewritten.
+      - name: Determine scan scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCED: ${{ github.event.forced }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSHER: ${{ github.actor }}
+          REF: ${{ github.ref_name }}
+        run: |
+          mkdir -p scan-results
+          forced=false; mode=full; range=""
+          if [ "$EVENT" = "pull_request" ]; then
+            git fetch -q origin "$PR_BASE" 2>/dev/null || true
+            BASE=$(git merge-base "$PR_BASE" "$PR_HEAD" 2>/dev/null || echo "$PR_BASE")
+            mode=diff; range="$BASE..$PR_HEAD"
+            ctx="Pull request \`$BASE..$PR_HEAD\` (changed files)"
+          elif [ "$EVENT" = "push" ] && [ "$FORCED" = "true" ]; then
+            forced=true
+            ctx="⚠️ **FORCE PUSH** to \`$REF\` by @$PUSHER (\`${BEFORE:0:8}\` → \`${AFTER:0:8}\`). Full repository scan."
+          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            mode=diff; range="$BEFORE..$AFTER"
+            ctx="Push to \`$REF\` \`${BEFORE:0:8}..${AFTER:0:8}\` (changed files)"
+          else
+            ctx="Full repository scan of \`$REF\`"
+          fi
+
+          if [ "$mode" = "diff" ]; then
+            git diff --name-only --diff-filter=ACMRT "${range%%..*}" "${range##*..}" > scan-results/files.txt
+          else
+            git ls-files > scan-results/files.txt
+          fi
+          echo "Files to scan: $(wc -l < scan-results/files.txt)"
+          {
+            echo "forced=$forced"; echo "mode=$mode"; echo "range=$range"
+            echo "context<<EOF"; echo "$ctx"; echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Malware & backdoor heuristics
+        run: python3 scripts/scanner.py heuristics --files scan-results/files.txt --out scan-results/heuristics.json
+
+      - name: Secret scan (Gitleaks)
+        continue-on-error: true
+        env:
+          RANGE: ${{ steps.scope.outputs.range }}
+        run: |
+          ARGS=(detect --source /repo --no-banner --redact --exit-code 0
+                --report-format json --report-path /repo/scan-results/gitleaks.json)
+          [ -n "$RANGE" ] && ARGS+=(--log-opts "$RANGE")
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest "${ARGS[@]}"
+
+      - name: Dependency / IaC / secret scan (Trivy)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" aquasec/trivy:latest fs --quiet \
+            --scanners vuln,misconfig,secret --severity MEDIUM,HIGH,CRITICAL \
+            --skip-dirs /repo/scan-results --skip-dirs /repo/.git \
+            --format json --output /repo/scan-results/trivy.json /repo
+
+      - name: Static analysis (Semgrep)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest semgrep scan \
+            --config p/security-audit --config p/secrets --config p/supply-chain \
+            --metrics=off --quiet --exclude scan-results --exclude scripts/scanner.py \
+            --json --output scan-results/semgrep.json || true
+
+      - name: Restore ClamAV signature cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/clamav-db
+          key: clamav-db-${{ github.run_id }}
+          restore-keys: clamav-db-
+
+      - name: Malware signature scan (ClamAV)
+        continue-on-error: true
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y clamav > /dev/null
+          sudo systemctl stop clamav-freshclam 2>/dev/null || true
+          mkdir -p /tmp/clamav-db
+          sudo freshclam --datadir=/tmp/clamav-db --quiet || echo "freshclam failed, using cached signatures"
+          sudo chmod -R a+r /tmp/clamav-db
+          # Scan the whole working tree (malware can hide in any file, changed or not).
+          clamscan -r -i --database=/tmp/clamav-db --exclude-dir='^\./\.git$' --exclude-dir='^\./scan-results$' \
+            --max-filesize=100M --log=scan-results/clamav.log . || true
+
+      - name: Build report & verdict
+        id: report
+        env:
+          SCAN_CONTEXT: ${{ steps.scope.outputs.context }}
+          FAIL_ON: ${{ vars.SCAN_FAIL_ON || 'high' }}
+        run: |
+          python3 scripts/scanner.py report --dir scan-results --md scan-results/report.md --fail-on "$FAIL_ON"
+          cat scan-results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-results-${{ github.run_id }}
+          path: scan-results/
+          retention-days: 30
+
+      # ---------------------------------------------------------- actions ---
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        continue-on-error: true   # fork PRs get a read-only token
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('scan-results/report.md', 'utf8') +
+              `\n[Full run & artifacts](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            const issue_number = context.payload.pull_request.number;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number, per_page: 100 });
+            const mine = comments.find(c => c.body && c.body.includes('<!-- code-scanner-bot -->'));
+            if (mine) await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+
+      - name: Label PR
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        env:
+          VERDICT: ${{ steps.report.outputs.verdict }}
+        with:
+          script: |
+            const issue_number = context.payload.pull_request.number;
+            const all = ['security:pass', 'security:fail', 'security:malicious'];
+            const want = `security:${process.env.VERDICT}`;
+            for (const l of all) {
+              if (l === want) continue;
+              try { await github.rest.issues.removeLabel({ ...context.repo, issue_number, name: l }); } catch (e) {}
+            }
+            await github.rest.issues.addLabels({ ...context.repo, issue_number, labels: [want] });
+
+      - name: Close malicious PR
+        if: github.event_name == 'pull_request' && steps.report.outputs.verdict == 'malicious' && vars.AUTO_CLOSE_MALICIOUS_PR == 'true'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pull_number = context.payload.pull_request.number;
+            await github.rest.issues.createComment({ ...context.repo, issue_number: pull_number,
+              body: '🚨 This pull request was **automatically closed** by Code Scanner Bot because it contains code matching malware / backdoor patterns. A maintainer must review it before it can be reopened.' });
+            await github.rest.pulls.update({ ...context.repo, pull_number, state: 'closed' });
+
+      - name: Raise security alert issue (force push or malicious code)
+        if: github.event_name == 'push' && (steps.scope.outputs.forced == 'true' || steps.report.outputs.verdict == 'malicious')
+        uses: actions/github-script@v7
+        env:
+          VERDICT: ${{ steps.report.outputs.verdict }}
+          FORCED: ${{ steps.scope.outputs.forced }}
+          BEFORE: ${{ github.event.before }}
+          AUTO_RESTORE: ${{ vars.AUTO_RESTORE_ON_FORCE_PUSH }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { VERDICT, FORCED, BEFORE, AUTO_RESTORE } = process.env;
+            const branch = context.ref.replace('refs/heads/', '');
+            const restoring = FORCED === 'true' && VERDICT !== 'pass' && AUTO_RESTORE === 'true';
+            const title = `${VERDICT === 'malicious' ? '🚨 Malicious code' : FORCED === 'true' ? '⚠️ Force push' : 'Security alert'} on \`${branch}\` by @${context.actor} (scan: ${VERDICT})`;
+            let body = fs.readFileSync('scan-results/report.md', 'utf8');
+            if (FORCED === 'true') {
+              body += `\n### Force push details\n- Branch: \`${branch}\`\n- Before: \`${BEFORE}\`\n- After: \`${context.sha}\`\n- Pushed by: @${context.actor}\n`;
+              body += restoring
+                ? `\n**Action taken:** the branch is being rolled back to \`${BEFORE}\` automatically.\n`
+                : `\nTo restore the previous state:\n\`\`\`bash\ngit fetch origin ${BEFORE}\ngit push --force origin ${BEFORE}:refs/heads/${branch}\n\`\`\`\n`;
+            }
+            body += `\n[Workflow run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            await github.rest.issues.create({ ...context.repo, title, body,
+              labels: ['security-alert'] }).catch(async e => {
+                // label may not exist yet; retry without it
+                await github.rest.issues.create({ ...context.repo, title, body });
+              });
+
+      - name: Fail the check (blocks merge when this check is required)
+        if: steps.report.outputs.verdict != 'pass'
+        env:
+          VERDICT: ${{ steps.report.outputs.verdict }}
+        run: |
+          echo "::error title=Code Scanner Bot::Verdict is '$VERDICT'. See the job summary for findings."
+          exit 1
+
+  # Roll a force-pushed branch back to its previous commit if the new code failed the scan.
+  restore-force-push:
+    name: Roll back bad force push
+    needs: scan
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.scan.outputs.forced == 'true' &&
+      (needs.scan.outputs.verdict == 'fail' || needs.scan.outputs.verdict == 'malicious') &&
+      vars.AUTO_RESTORE_ON_FORCE_PUSH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore previous branch head
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git fetch -q origin "$BEFORE" || { echo "::error::Previous commit $BEFORE is no longer fetchable"; exit 1; }
+          # Only roll back if nobody has pushed again since the bad force push.
+          CURRENT=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          if [ "$CURRENT" != "$AFTER" ]; then
+            echo "::warning::Branch moved since the force push ($CURRENT); not rolling back."
+            exit 0
+          fi
+          git push --force-with-lease="refs/heads/$BRANCH:$AFTER" origin "$BEFORE:refs/heads/$BRANCH"
+          echo "::notice::Rolled $BRANCH back from $AFTER to $BEFORE"

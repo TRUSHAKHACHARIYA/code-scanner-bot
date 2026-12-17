@@ -1,0 +1,2 @@
+# Paths the scanner should skip (globs ok, trailing / = folder)
+# tests/fixtures/
