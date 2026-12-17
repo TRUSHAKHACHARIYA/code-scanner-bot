@@ -98,6 +98,19 @@ FILE_RULES = [
     ("setup-py-network", "high", "setup.py performs network calls at install time",
      re.compile(r"(?:^|/)setup\.py$"),
      r"(?:urllib\.request|requests\.(?:get|post)|urlopen|socket\.socket|subprocess\.)"),
+    # --- Force-push malware campaign seen on this account (Nov-Dec 2026) ---
+    ("vscode-autorun-task", "critical", "VS Code task that runs automatically when the folder is opened",
+     re.compile(r"(?:^|/)\.vscode/tasks\.json$"),
+     r"\"runOn\"\s*:\s*\"folderOpen\""),
+    ("vscode-autorun-settings", "high", "VS Code settings that allow tasks to auto-run",
+     re.compile(r"(?:^|/)\.vscode/settings\.json$"),
+     r"\"task\.allowAutomaticTasks\"\s*:\s*\"?on"),
+    ("npm-hidden-init-hook", "critical", "package.json script runs a hidden loader (node init)",
+     re.compile(r"(?:^|/)package\.json$"),
+     r"\"[^\"]+\"\s*:\s*\"[^\"]*\bnode\s+\.?/?init(?:\.js)?\b[^\"]*&&"),
+    ("gitignore-config-bat", "high", "config.bat hidden through .gitignore (known malware marker)",
+     re.compile(r"(?:^|/)\.gitignore$"),
+     r"^\s*config\.bat\s*$"),
     # Dangerous GitHub Actions patterns
     ("gha-pr-target-checkout", "high", "pull_request_target workflow checks out untrusted PR code",
      re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$"),
@@ -107,6 +120,9 @@ FILE_RULES = [
      r"run:[^\n]*\$\{\{\s*github\.event\.(?:issue\.title|issue\.body|pull_request\.title|pull_request\.body|comment\.body|review\.body|head_commit\.message|pull_request\.head\.ref)"),
 ]
 
+PADDED_PAYLOAD = re.compile(r"\S([ \t]{150,})[^\s]")  # code, then 150+ spaces, then more code on the same line
+FONT_EXT = {".ttf", ".otf", ".woff", ".woff2", ".eot"}
+FONT_MAGIC = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"wOFF", b"wOF2", b"ttcf")
 BIDI_CHARS = re.compile("[\u202a-\u202e\u2066-\u2069]")  # Trojan Source
 LONG_BASE64 = re.compile(r"['\"`]([A-Za-z0-9+/]{2000,}={0,2})['\"`]")
 SOURCE_EXT = {".js", ".mjs", ".cjs", ".ts", ".py", ".php", ".rb", ".sh", ".bash",
@@ -174,6 +190,11 @@ def scan_file(path: Path, rel: str):
                 continue
             add("committed-binary", "high", f"Committed {kind} - binaries cannot be reviewed")
             return findings
+    if path.suffix.lower() in FONT_EXT and not raw.startswith(FONT_MAGIC) and raw[:34] != b"" and \
+            not (path.suffix.lower() == ".eot" and len(raw) > 34):
+        if re.search(rb"(?:function|=>|require\(|eval\(|var |const |let )", raw[:200000]):
+            add("fake-font-script", "critical", "Font file that is really script code (disguised payload)")
+            return findings
     if b"\x00" in raw[:8000]:
         return findings  # other binary (images etc.) - left to ClamAV
 
@@ -189,6 +210,12 @@ def scan_file(path: Path, rel: str):
             m = rx.search(text)
             if m:
                 add(rid, sev, desc, line_of(text, m.start()), snippet(text, m.start()))
+
+    m = PADDED_PAYLOAD.search(text)
+    if m:
+        add("whitespace-padded-payload", "critical",
+            "Code hidden after a long run of spaces (pushed off-screen in editors)",
+            line_of(text, m.start()), "<code after " + str(len(m.group(1))) + " spaces>")
 
     m = BIDI_CHARS.search(text)
     if m:
