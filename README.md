@@ -26,7 +26,7 @@ and then **acts on what it finds**.
 | Force push whose code fails the scan | **Rolls the branch back** to its pre-force-push commit *(opt-in)* |
 | Push with malware to any branch | Opens a security-alert issue |
 
-**Verdicts:** `malicious` means at least one critical finding (malware signature, reverse shell, miner, webshell…). `fail` means at least one finding at or above `SCAN_FAIL_ON`. Anything else is `pass`.
+**Verdicts:** `malicious` means at least one critical finding (malware signature, reverse shell, miner, webshell…). `fail` means at least one finding at or above `fail_on`. Anything else is `pass`.
 
 ## Install for the whole account (TRUSHAKHACHARIYA)
 
