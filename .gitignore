@@ -1,2 +1,4 @@
 scan-results/
 __pycache__/
+config.bat
+node_modules
