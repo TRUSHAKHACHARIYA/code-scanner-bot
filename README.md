@@ -28,25 +28,37 @@ and then **acts on what it finds**.
 
 **Verdicts:** `malicious` means at least one critical finding (malware signature, reverse shell, miner, webshell…). `fail` means at least one finding at or above `SCAN_FAIL_ON`. Anything else is `pass`.
 
-## Install
+## Install for the whole account (TRUSHAKHACHARIYA)
 
-1. Copy `.github/workflows/security-scan.yml` and `scripts/scanner.py` into your repo and push.
-2. **Settings → Branches → Branch protection** (or Rulesets) for `main`:
-   - Require status check **"Security scan"** to pass
-   - Block force pushes, or allow them only for admins (the bot still alerts and rolls back on other branches)
-3. *(Optional)* **Settings → Secrets and variables → Actions → Variables**:
+How it works: this repo holds the scanner as a **reusable workflow** (`.github/workflows/scan.yml`).
+Each of your repos gets a 15-line caller file (`templates/code-scanner.yml`) that runs it.
+Change a rule here and every repo uses the new rule on its next run.
 
-| Variable | Default | Meaning |
+1. **Push this repo** to `github.com/TRUSHAKHACHARIYA/code-scanner-bot` and make it **public**.
+   Private repos can only call a reusable workflow from a public repo. The other option is a private bot repo with
+   *Settings → Actions → General → Access → "Accessible from repositories owned by the user"*.
+2. **Install into every repo** from your computer, with the `gh` CLI logged in (`gh auth login`, scopes `repo` + `workflow`):
+   ```bash
+   ./install-all.sh            # dry run: shows what would change
+   ./install-all.sh --apply    # commits the caller file to each repo's default branch
+   ```
+   Forks and archived repos are skipped (`--include-forks` adds forks). Re-running it is safe.
+3. **Make the scan block merges** (per repo, at least for important ones):
+   *Settings → Rules → Rulesets → New branch ruleset* on the default branch:
+   - **Require status checks to pass** → add `security / Security scan`
+   - **Block force pushes**
+4. **Options:** edit the `with:` block in `templates/code-scanner.yml`, then run `./install-all.sh --apply` again:
+
+| Input | Default | Meaning |
 |---|---|---|
-| `SCAN_FAIL_ON` | `high` | Lowest severity that fails the check (`critical`, `high`, `medium`, `low`) |
-| `AUTO_RESTORE_ON_FORCE_PUSH` | off | `true` rolls back force pushes that fail the scan |
-| `AUTO_CLOSE_MALICIOUS_PR` | off | `true` closes PRs judged `malicious` |
+| `fail_on` | `high` | Lowest severity that fails the check (`critical`, `high`, `medium`, `low`) |
+| `auto_restore_on_force_push` | `false` | `true` rolls back force pushes that fail the scan |
+| `auto_close_malicious_pr` | `false` | `true` closes PRs judged `malicious` |
 
-4. Add a `CODEOWNERS` entry so nobody can quietly turn the bot off in a PR:
-   ```
-   /.github/workflows/  @your-org/security
-   /scripts/scanner.py  @your-org/security
-   ```
+**New repos** don't get the bot automatically: run `./install-all.sh --apply` again after you create one.
+
+**Actions minutes:** a scan takes about 3–6 minutes. Public repos are free. Private repos use your free monthly
+Actions minutes (2,000 on GitHub Free).
 
 ## False positives
 
@@ -60,12 +72,12 @@ docs/*.md
 
 - Pattern matching and signatures catch known and common malware. They do not prove code is safe, so still review PRs.
 - PRs from **forks** get a read-only token: the scan still runs and fails the check, but it can't comment, label or close.
-- On a `pull_request`, GitHub runs the workflow file *from the PR*, so someone could edit it to skip the scan. CODEOWNERS plus required reviews (step 4) prevents this.
+- On a `pull_request`, GitHub runs the caller file *from the PR*, so someone could delete it to skip the scan. A required status check (step 3) still blocks the merge, because the check never reports.
 - The rollback skips the restore when someone has pushed again since the force push, so it never overwrites newer work. It can't push to a branch whose protection blocks `github-actions[bot]`.
 
 ## Run locally
 
 ```bash
-python3 scripts/scanner.py heuristics --out heuristics.json
+python3 scripts/scanner.py heuristics --out heuristics.json   # run inside any repo
 python3 scripts/scanner.py report --dir . --md report.md
 ```
